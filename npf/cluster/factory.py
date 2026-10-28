@@ -39,7 +39,7 @@ def _warn_not_in_cluster(asked, role):
 
 
 nodePattern = regex.compile(
-    "(?P<role>[a-zA-Z0-9]+)=(:?(?P<user>[a-zA-Z0-9]+)@)?(?P<addr>[a-zA-Z0-9._-]+)(:?[:](?P<path>[a-zA-Z0-9_./~-]+))?")
+    "(?P<role>[a-zA-Z0-9]+)=(?P<docker>docker://)?(:?(?P<user>[a-zA-Z0-9]+)@)?(?P<addr>[a-zA-Z0-9._-]+)(:?[:](?P<path>[a-zA-Z0-9_./~-]+))?")
 
 
 def executor(role, default_role_map):
