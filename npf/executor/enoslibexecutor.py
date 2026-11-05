@@ -227,3 +227,59 @@ class EnoslibExecutor(Executor):
             a.file(path=dest_dir, state="directory", become=sudo)
             a.copy(dest=dest_file, content=content, become=sudo)
         return True
+
+    # Never sent to the node, as with the SSH executor
+    _IGNORED = ('.git', '.vimhistory')
+
+    def _tree_size(self, path):
+        """:return: the size in bytes of a file, or of a folder without the _IGNORED ones"""
+        if not os.path.isdir(path):
+            return os.path.getsize(path)
+        total = 0
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if d not in self._IGNORED]
+            for f in files:
+                fp = os.path.join(root, f)
+                if not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+        return total
+
+    def sendFolder(self, path, local=None):
+        """Copies a file or folder (relative to `local`, default the current directory) to self.path/path, with
+        ansible's copy module: only the files that changed are sent, as with the SSH executor.
+
+        :return: (bytes sent, bytes already up to date)
+        """
+        lpath = os.path.join(local, path) if local else path
+        if not os.path.exists(lpath):
+            raise FileNotFoundError("[Errno 2] No such local file %s in %s" % (lpath, os.getcwd()))
+        remote = self.path + path
+        if os.path.isdir(lpath):
+            # Each entry on its own, so the ignored folders are left out
+            entries = [(e.path, remote.rstrip('/') + '/' + e.name, e.is_dir(follow_symlinks=False))
+                       for e in os.scandir(lpath) if e.name not in self._IGNORED]
+            folder = remote
+        else:
+            entries = [(lpath, remote, False)]
+            folder = os.path.dirname(remote)
+        sizes = {}
+        with en.actions(roles=self.machine) as a:
+            if folder:
+                a.file(path=folder, state="directory")
+            for src, dest, is_dir in entries:
+                name = "npf-send " + dest
+                sizes[name] = self._tree_size(src)
+                # With the trailing slashes, ansible copies the content of the folder in dest
+                a.copy(task_name=name, src=src + os.sep if is_dir else src, dest=dest + '/' if is_dir else dest)
+        sent = skipped = 0
+        for r in a.results:
+            if r.task in sizes:
+                if r.payload.get('changed'):
+                    sent += sizes.pop(r.task)
+                else:
+                    skipped += sizes.pop(r.task)
+        return sent, skipped
+
+    def deleteFolder(self, path):
+        with en.actions(roles=self.machine) as a:
+            a.file(path=self.path + path, state="absent")

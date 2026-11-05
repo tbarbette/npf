@@ -132,6 +132,40 @@ class TestEnoslibAnsibleExecutor(_ExecutorTest):
         self.assertNotIn("timeout", self.cmds[1])
 
 @unittest.skipIf(en is None, "enoslib is not installed")
+class TestEnoslibSendFolder(_ExecutorTest):
+    """Files go through ansible's copy module, to the local host here"""
+
+    def test_send_folder(self):
+        ex = self.executor(en.LocalHost())
+        local = tempfile.mkdtemp(prefix="npf-ut-src-")
+        os.makedirs(os.path.join(local, "repo", "bin"))
+        os.makedirs(os.path.join(local, "repo", ".git"))
+        with open(os.path.join(local, "repo", "bin", "tool"), "w") as f:
+            f.write("12345")
+        with open(os.path.join(local, "repo", ".git", "HEAD"), "w") as f:
+            f.write("ref")
+        with open(os.path.join(local, "repo", "README"), "w") as f:
+            f.write("abc")
+
+        self.assertEqual(ex.sendFolder("repo", local), (8, 0))
+        with open(os.path.join(self.dir, "repo", "bin", "tool")) as f:
+            self.assertEqual(f.read(), "12345")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "repo", ".git")))
+        # Only what changed is sent again
+        self.assertEqual(ex.sendFolder("repo", local), (0, 8))
+        with open(os.path.join(local, "repo", "README"), "w") as f:
+            f.write("abcd")
+        self.assertEqual(ex.sendFolder("repo/README", local), (4, 0))
+
+        ex.deleteFolder("repo")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "repo")))
+
+    def test_missing(self):
+        with self.assertRaises(FileNotFoundError):
+            self.executor(en.LocalHost()).sendFolder("nothing", self.dir)
+
+
+@unittest.skipIf(en is None, "enoslib is not installed")
 class TestEnoslibSSHParameters(unittest.TestCase):
     """enoslib_ssh=True: the parameters ansible would get, for NPF's SSH executor."""
 
