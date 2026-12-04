@@ -374,6 +374,15 @@ class Test:
               "to the section header (%%%s python-inline), or run with --python-inline."
               % (s.source, line, m.group(0), what, more, s.header))
 
+    def remote_build_skipped(self, repo_obj, repo_under_test):
+        """Why repo_obj must not be built on the nodes with --remote-build, or None. As for a local build, the
+        dependencies given to --no-build-deps, and the tested repositories with --no-build, are used as they are."""
+        if repo_obj.reponame in (getattr(self.options, 'no_build_deps', None) or []):
+            return "--no-build-deps names it"
+        if getattr(self.options, 'no_build', False) and repo_obj.reponame in [r.reponame for r in repo_under_test]:
+            return "--no-build was given"
+        return None
+
     def build_deps(self, repo_under_test: List[Repository], v_internals={}, no_build=False, done=None):
         if done is None:
             done = set()
@@ -434,7 +443,7 @@ class Test:
                 t,s = node.executor.sendFolder(rbp,local,only=only)
                 sent[(repo, node)] = sent.get((repo, node), 0) + t
             except Exception as e:
-                print ("While sending %s (to folder %s) on node %s= " %  (bp, rbp, node.addr))
+                print ("While sending %s (to folder %s) on node %s= " %  (bp, rbp, node.get_name()))
                 raise e
             if t > 0 and s > 0:
                 print("%d bytes sent / %d bytes already up to date." % (t,s))
@@ -454,6 +463,13 @@ class Test:
                 if not repo_obj.url:
                     # Nothing to build, such as the local repository
                     continue
+                skipped = self.remote_build_skipped(repo_obj, repo_under_test)
+                if skipped:
+                    if not self.options.quiet_build:
+                        print("Not building %s on %s (%s): the test uses the build that is there" %
+                              (repo_obj.reponame, node.get_name(), skipped))
+                    built_repos.add(repo_obj.reponame)
+                    continue
                 build = repo_obj.get_last_build()
                 # Like a local build, only when the binary is missing or of another version, or if sources changed
                 if self.options.force_build or repo_obj.reponame in getattr(self.options, 'force_build_deps', []):
@@ -470,7 +486,7 @@ class Test:
                 if not self.options.quiet_build:
                     print("Building %s on %s (because %s)" % (repo_obj.reponame, node.get_name(), reason))
                 if not build.compile(quiet=self.options.quiet_build, show_cmd=self.options.show_build_cmd, node=node):
-                    raise Exception("Could not compile %s remotely on %s" % (repo_obj.reponame, node.addr))
+                    raise Exception("Could not compile %s remotely on %s" % (repo_obj.reponame, node.get_name()))
                 built_repos.add(repo_obj.reponame)
 
         st = dict([(f, v.makeValues()[0]) for f, v in self.variables.statics().items()])
