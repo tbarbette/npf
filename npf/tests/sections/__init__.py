@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import copy
 import re
 import time
 from typing import List, Set
@@ -223,6 +224,14 @@ class SectionVariable(Section):
         self.content = ''
         self.vlist = OrderedDict()
         self.aliases = {}
+        # How this section's own lines assign each variable, for merge_include(): the variables they set (=), what they
+        # append to them since the last = (+=), and the ones they only default (?=)
+        self._sets = set()
+        self._extends = OrderedDict()
+        self._defaults = set()
+        # This file's own values before its first %include is merged, and the values its includes give
+        self._own = None
+        self._from_includes = OrderedDict()
 
     @staticmethod
     def replace_variables(v: dict, content: str, self_role=None,self_node=None, default_role_map={}):
@@ -399,6 +408,39 @@ class SectionVariable(Section):
                 return
 
         self._assign(self.vlist, getattr(val, "assign", "="), var, val)
+        self._record(getattr(val, "assign", "="), var, val)
+
+    def _record(self, assign, var, val):
+        """Remembers how this section assigns var, for merge_include()"""
+        if assign == '=':
+            self._sets.add(var)
+            self._extends.pop(var, None)
+        elif assign == '+=':
+            val = copy.deepcopy(val)
+            self._extends[var] = self._extends[var] + val if var in self._extends else val
+        else:
+            self._defaults.add(var)
+
+    def _over(self, prev, var, val):
+        """The value of var once this section's assignments, which give val when nothing came before, are read after
+        prev (None: unset). Variables' + changes the left one, so prev is copied."""
+        if prev is None or var in self._sets or not (var in self._extends or var in self._defaults):
+            return val
+        if var in self._extends:
+            return copy.deepcopy(prev) + self._extends[var]
+        return prev
+
+    def merge_include(self, included: 'SectionVariable'):
+        """Adds the variables of an %include. They are read as if they came before this file's own lines, wherever the
+        %include line is: this file's = replaces an include's value, its += appends to it and its ?= keeps it. An
+        include's ?= does not replace a value either, from this file or an earlier include. Otherwise, the later include
+        wins."""
+        if self._own is None:
+            self._own = OrderedDict(self.vlist)
+        for var, val in included.vlist.items():
+            self._from_includes[var] = included._over(self._from_includes.get(var), var, val)
+            own = self._own.get(var)
+            self.vlist[var] = self._over(self._from_includes[var], var, own) if own is not None else self._from_includes[var]
 
     @staticmethod
     def match_tags(text, tags):
@@ -445,6 +487,7 @@ class SectionVariable(Section):
                 return None, None, False
 
     def build(self, content:str, test, check_exists:bool=False, fail:bool=True):
+        self._sets, self._extends, self._defaults = set(), OrderedDict(), set()
         sections_stack = [self]
         for line in content.split("\n"):
             if line.strip() == "{":
@@ -474,6 +517,8 @@ class SectionVariable(Section):
                             else:
                                 raise Exception("Unknown variable %s" % var)
                     self._assign(sect.vlist, assign, var, val)
+                    if sect is self:
+                        self._record(assign, var, val)
         return OrderedDict(self.vlist.items())
 
     def finish(self, test):

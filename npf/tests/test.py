@@ -337,7 +337,7 @@ class Test:
                 if hasattr(imp.test, 'exit'):
                     imp.test.exit._role = imp.get_role()
             else: #is include
-                self.variables.vlist.update(imp.test.variables.vlist)
+                self.variables.merge_include(imp.test.variables)
 
     def python_inline(self, section) -> bool:
         """Whether the $(( )) of a section are Python expressions, evaluated by NPF"""
