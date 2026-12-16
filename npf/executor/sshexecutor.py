@@ -1,6 +1,6 @@
 import codecs
 import multiprocessing
-import os,errno
+import os
 import re
 import shlex
 import uuid
@@ -340,12 +340,32 @@ class SSHExecutor(Executor):
             print("Error while connecting to %s" % self.addr)
             raise e
 
+    @staticmethod
+    def _up_to_date(local, remote, remote_build):
+        """Whether the copy of a file on the node is the local one, from the size and the date, in seconds with SFTP"""
+        if local.st_size != remote.st_size:
+            return False
+        if remote_build:
+            return int(local.st_mtime) <= remote.st_mtime
+        # Not only a newer file: an older build may replace a newer one
+        return int(local.st_mtime) == remote.st_mtime
+
+    @staticmethod
+    def _put(sftp, local, remote, attr, remote_build):
+        """Sends a file with its mode and its date, for _up_to_date(). With remote_build, the copy keeps the date it is
+        sent at: make would ignore a source that changed before the last build of the node, but was sent after it."""
+        sftp.put(local, remote)
+        sftp.chmod(remote, attr.st_mode)
+        if not remote_build:
+            sftp.utime(remote, (attr.st_atime, attr.st_mtime))
+
     def sendFolder(self, path, local = None, only = None):
         """Sends the files of the local folder path (in local if given) that are missing on the node or have another
-        size there. If only is given, a set of absolute local paths, only these files are sent.
+        size or date there. If only is given, a set of absolute local paths, only these files are sent.
         :return: the bytes sent, and the bytes already on the node"""
         sftp = None
         debug = getattr(npf.globals.options, "debug", False)
+        remote_build = getattr(npf.globals.options, "remote_build", False)
         only_dirs = None
         if only is not None:
             only_dirs = set()
@@ -387,11 +407,10 @@ class SSHExecutor(Executor):
                                 if only is not None and os.path.abspath(os.path.join(lpath, entry.name)) not in only:
                                     continue
                                 remote = self.path + path + '/' + entry.name
-                                if not entry.name in rlist or entry.stat().st_size != sftp.stat(remote).st_size:
+                                es = entry.stat()
+                                if not entry.name in rlist or not self._up_to_date(es, sftp.stat(remote), remote_build):
                                     try:
-                                        es = entry.stat()
-                                        sftp.put(lpath + '/' + entry.name, remote)
-                                        sftp.chmod(remote, es.st_mode)
+                                        self._put(sftp, lpath + '/' + entry.name, remote, es, remote_build)
                                         total += es.st_size
                                         if debug:
                                             debug_sent(os.path.normpath(lpath + '/' + entry.name), es.st_size)
@@ -403,7 +422,7 @@ class SSHExecutor(Executor):
                                         print("Warning: could not read %s, so it is not sent to %s" %
                                               (lpath + '/' + entry.name, self.addr))
                                 else:
-                                    skipped += entry.stat().st_size
+                                    skipped += es.st_size
                             else:
                                 if entry.name in ignored:
                                     continue
@@ -427,21 +446,22 @@ class SSHExecutor(Executor):
                     if not os.path.isdir(lcurpath):
                         remote = self.path + path
                         try:
-                            s = sftp.stat(remote)
-                            skipped += s.st_size
-                        except IOError as e:
-                            if e.errno is errno.ENOENT:
-                                lpath = path if not local else local + os.sep + path
+                            lpath = path if not local else local + os.sep + path
+                            try:
+                                rs = sftp.stat(remote)
+                            except FileNotFoundError:
+                                rs = None
+                            # What is only on the node stays as it is
+                            if rs and (not os.path.exists(lpath) or self._up_to_date(os.stat(lpath), rs, remote_build)):
+                                skipped += rs.st_size
+                            else:
                                 es = os.stat(lpath)
-                                if not es:
-                                    raise FileNotFoundError("[Errno 2] No such local file %s in %s" % (lpath, os.getcwd()))
                                 try:
-                                    sftp.put(lpath, remote)
+                                    self._put(sftp, lpath, remote, es, remote_build)
                                 except PermissionError as e:
                                     raise PermissionError("[Errno 13] Permission denied when trying to send .access_test to the remote folder '%s' on %s. Do you have the rights?" % (os.path.dirname(remote), self.addr)) from None
                                 except FileNotFoundError as e:
                                     raise FileNotFoundError("[Errno 2] No such remote folder on %s: %s, please create it" % (self.addr,os.path.dirname(remote))) from None
-                                sftp.chmod(remote, es.st_mode)
                                 total += es.st_size
                         finally:
                             sftp.close()

@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -99,6 +100,91 @@ class TestSendFolderOnly(unittest.TestCase):
         _, _, out = self.send(folder)
         self.assertIn("[DEBUG] Sent %s (5 bytes) to n1" % os.path.join(folder, "build", "a.c"), out)
         self.assertTrue(out.startswith("\n"), "the first file starts a new line after 'Sending ...'")
+
+
+class _FolderSFTP:
+    """The SFTP client of a node whose files are in a local folder"""
+    listdir, stat, chmod, mkdir = (staticmethod(f) for f in (os.listdir, os.stat, os.chmod, os.mkdir))
+
+    @staticmethod
+    def put(local, remote):
+        shutil.copyfile(local, remote)
+
+    @staticmethod
+    def utime(path, times):
+        os.utime(path, tuple(int(t) for t in times))  # SFTP dates are in seconds
+
+    def close(self):
+        pass
+
+
+class TestSendFolderChanged(unittest.TestCase):
+    """sendFolder() sends again a file that changed, even when its size is the same"""
+
+    def setUp(self):
+        saved = npf.globals.options
+        self.addCleanup(setattr, npf.globals, "options", saved)
+        npf.globals.options = argparse.Namespace(color=False, sshconfig=False, quiet=True, show_cmd=False)
+        self.local = _folder(self)
+        self.node = _folder(self)
+        self.now = time.time()
+
+    def write(self, content, age):
+        """Writes the local file, as if it was age seconds ago"""
+        f = os.path.join(self.local, "build", "prog")
+        _write(f, content)
+        os.utime(f, (self.now - age, self.now - age))
+
+    def sent_at(self, age):
+        """Dates the copy of the node as if it was made age seconds ago"""
+        os.utime(os.path.join(self.node, "build", "prog"), (self.now - age, self.now - age))
+
+    def send(self, path="build"):
+        """:return: the bytes sent, the bytes skipped, and the content on the node"""
+        from npf.executor.sshexecutor import SSHExecutor
+        ex = SSHExecutor("root", "n1", self.node, 22)
+        with mock.patch.object(ex, "get_connection"), \
+                mock.patch("paramiko.SSHClient.load_system_host_keys"), \
+                mock.patch("paramiko.SFTPClient.from_transport", return_value=_FolderSFTP()):
+            sent, skipped = ex.sendFolder(path, local=self.local)
+        with open(os.path.join(self.node, "build", "prog")) as f:
+            return sent, skipped, f.read()
+
+    def test_same_size(self):
+        for path in ("build", "build/prog"):
+            with self.subTest(path=path):
+                self.write("N=10", age=100.5)
+                self.send(path)
+                self.assertEqual(self.send(path), (0, 4, "N=10"), "nothing changed")
+                self.write("N=20", age=50)
+                self.assertEqual(self.send(path), (4, 0, "N=20"))
+                self.write("N=30", age=500)
+                self.assertEqual(self.send(path), (4, 0, "N=30"), "back to an older build")
+
+    def test_copy_with_the_date_it_was_sent_at(self):
+        # From a version of NPF that did not set the date: it may be an old build, so it is sent once more
+        self.write("N=10", age=100)
+        self.send()
+        self.sent_at(50)
+        self.assertEqual(self.send()[:2], (4, 0))
+        self.assertEqual(self.send()[:2], (0, 4))
+
+    def test_only_on_the_node(self):
+        _write(os.path.join(self.node, "build", "prog"), "N=10")
+        self.assertEqual(self.send("build/prog"), (0, 4, "N=10"))
+
+    def test_remote_build(self):
+        npf.globals.options.remote_build = True
+        self.write("N=10", age=100)
+        self.send()
+        copy = os.path.join(self.node, "build", "prog")
+        self.assertGreaterEqual(os.stat(copy).st_mtime, int(self.now), "newer than the builds of the node, for make")
+        self.assertEqual(self.send(), (0, 4, "N=10"), "nothing changed")
+        # Changed while the node was building the previous copy
+        self.sent_at(50)
+        self.write("N=20", age=40)
+        self.assertEqual(self.send(), (4, 0, "N=20"))
+        self.assertGreaterEqual(os.stat(copy).st_mtime, int(self.now))
 
 
 if __name__ == '__main__':
