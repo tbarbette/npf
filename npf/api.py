@@ -39,6 +39,7 @@ def run(npf_script: str, series: List[str] = [], roles: Dict = {},
 
     import logging
     import argparse
+    import npf.cluster.factory as _factory
     import npf.cmdline as _cmdline
     import npf.globals as _globals
     import npf.parsing as _parsing
@@ -71,6 +72,7 @@ def run(npf_script: str, series: List[str] = [], roles: Dict = {},
 
     # Clear stale roles from previous calls (important in Jupyter where cells run multiple times)
     _globals.roles.clear()
+    _factory._warned_roles.clear()
 
     _parsing.create_local()
 
