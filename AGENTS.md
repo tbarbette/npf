@@ -273,6 +273,8 @@ It is better to send a "setup.sh" scripts and run it than embed it in the .npf f
 
 Do not use "cat <<EOF > " inside the NPF file, use %file instead.
 
+Likewise, do not cram a parser or helper into `%script` as an inline `python3 -c '...'` heredoc or a multi-line `awk '...'` program. Put it in its own `%file@role name.py` (or `.awk`, `.sh`) block and feed it from the script as an argument — e.g. `mytool ... | tee log.txt` then `python3 parse.py log.txt`. The `%script` stays a couple of readable lines, the helper is a real file you can lint, run and debug on its own, and the logic is not buried in shell-quoting.
+
 ## %import — reusable modules
 
 ```
@@ -389,6 +391,27 @@ After a run, NPF writes:
 - `<testname>-<RESULT_KEY>.png` — auto-generated graphs
 - A Jupyter notebook (with `--notebook`)
 - A web page (with `--web`)
+
+## Pitfalls
+
+- **Variable names may contain `-` and `.`** (`NAME_REGEX` in `npf/models/variables/variable.py`), so `$when-$mode`
+  refers to a variable named `when-`, which does not exist: NPF leaves it to the shell, where it is empty. Write
+  `${when}-${mode}`, and use braces whenever a variable is followed by `-` or `.`.
+- **An `%include` file cannot define dynamic variables** (lists, ranges: "Imports cannot have dynamic variables. Their
+  parents decides what's dynamic."). Define the list in the including file, with tag-conditioned lines when it
+  depends on the series (`nginx:check={conn,req,app}` after `check={conn,app}`).
+- **One series per configuration, without building anything**: a repository with `method=local`, an empty `url=` and
+  `tags=NAME` gives each series a tag, and `%NAME:include conf.d/NAME.npf` includes that series' constants. The test is
+  parsed once per series with the repository's tags (`Test.expand_folder(..., tags=repo.tags + tags)` in
+  `npf/tests/test_driver.py`). Run as `npf a:"Title A" b:"Title B" --test test.npf`, with `repo/a.repo` next to the test.
+- **SSH reads `ProxyCommand` from `~/.ssh/config`, not `ProxyJump`**, and a node file cannot set either. To reach nodes
+  behind a jump host, run NPF on a host that reaches them, or give each node a `ProxyCommand` in `~/.ssh/config`
+  (`addr=` naming that host).
+- **A script that runs `pkill -f PATTERN` kills itself** (on Linux) when PATTERN appears in the script: the script is
+  passed on the command line of the shell. Kill by process name (`pkill -x`) or by a PID saved in a file.
+- **The folder of `path=` in a node file** must exist on the node before NPF connects.
+- The PyPI release (2.1.1) lags behind this repository: install from a checkout (`pip install --force-reinstall
+  --no-deps /path/to/npf`; a plain `--upgrade` keeps 2.1.1, as the version string is the same).
 
 ## Debugging
 

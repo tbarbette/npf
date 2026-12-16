@@ -68,9 +68,14 @@ class Node:
                 match = re.match(r'(?P<var>' + Variable.ALLOWED_NODE_VARS + ')=(?P<val>.*)', line,
                                  re.IGNORECASE)
                 if match:
+                    val = match.group('val')
                     if match.group('var') == 'nfs':
-                        self.nfs = get_bool(match.group('val'))
-                    setattr(executor, match.group('var'), match.group('val'))
+                        self.nfs = get_bool(val)
+                    elif match.group('var') == 'path' and val and not val.endswith('/'):
+                        # As the executors' constructors do: the SSH executor appends file names to its path
+                        # (sendFolder, the access test), so path=/root/npf-run would look for /root/npf-run.access_test
+                        val += '/'
+                    setattr(executor, match.group('var'), val)
                     continue
                 raise Exception("%s:%d : Unknown node config line %s" % (clusterFilePath, i, line))
             self.parsed = True

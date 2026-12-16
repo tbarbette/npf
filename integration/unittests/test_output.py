@@ -34,6 +34,36 @@ class TestOutput(unittest.TestCase):
         with open(os.path.join(folder, "B.csv")) as f:
             self.assertEqual(f.read().split("\n"), ["1 0.5 2 1.0 0 1", "2 1.0 2 2.0 0 2", ""])
 
+    def test_barplot_names_follow_bars(self):
+        """With one variable on X, the bars are sorted on its labels ({value:Label,...}), and the runs on its values:
+        each bar must keep its own name"""
+        from unittest import mock
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from npf.output.graph.plots.barplot import do_barplot
+
+        def bars(x, y, values):
+            """:return: the height of the bar above each name"""
+            graph = mock.Mock()
+            graph.format_figure.return_value = False
+            graph.configdict.return_value = {}
+            graph.config.return_value = None
+            graph.config_bool.side_effect = lambda key, default=False: default
+            build = mock.Mock(_color="blue")
+            build.pretty_name.return_value = "A"
+            fig, axis = plt.subplots()
+            self.addCleanup(plt.close, fig)
+            runs = [Run(OrderedDict(MODE=v)) for v in values]
+            do_barplot(graph, axis, runs, ["MODE"], "X", [(x, y, [(v, 0, [v]) for v in y], build)], 0)
+            return dict(zip([t.get_text() for t in axis.get_xticklabels()], [p.get_height() for p in axis.patches]))
+
+        # As convert_to_xyeb gives them, sorted on the labels
+        self.assertEqual(bars(np.array(["Alpha", "Mike", "Zulu"]), np.array([3, 2, 1]),
+                              [("a", "Zulu"), ("b", "Mike"), ("c", "Alpha")]), {"Zulu": 1, "Mike": 2, "Alpha": 3})
+        # The names are written as in the test script, also when numpy turns the integers into floats
+        self.assertEqual(bars(np.array([0.5, 1, 2]), np.array([1, 2, 3]), [0.5, 1, 2]), {"0.5": 1, "1": 2, "2": 3})
+
     def test_barplot_labels_prefix(self):
         """Labels of combined variables, when the name of one is the beginning of another one, as MPRQ and
         MPRQ_MEMCPY_LEN: it looped forever"""
