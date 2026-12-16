@@ -108,6 +108,13 @@ def do_barplot(graph, axis, vars_all, dyns, result_type, data, shift, show_value
                 graph.write_labels(show_values, rects, plt, build._color, isLog=isLog)
 
         ss = combine_variables_late(graph, vars_all, dyns)
+        if len(dyns) == 1:
+            # convert_to_xyeb may have sorted the bars on the labels of the variable ({value:Label,...}), while vars_all
+            # is sorted on its values: put the names in the order of the bars
+            bars = [str(v) for v in data[0][0]]
+            names = [str(v) for v in np.array([run.print_variable(dyns[0]) for run in vars_all])]
+            if sorted(bars) == sorted(names):
+                ss = [ss[names.index(v)] for v in bars]
 
         if not bool(graph.config_bool('graph_x_label', True)):
             ss = ["" for i in range(n_series)]
