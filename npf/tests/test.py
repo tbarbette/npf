@@ -8,9 +8,10 @@ import shutil
 import datetime
 import itertools
 import string
+import difflib
 from pathlib import Path
 from queue import Empty
-from typing import List, Tuple, Dict
+from typing import List, Set, Tuple, Dict
 import numpy as np
 from npf import osutils
 from npf.cluster.factory import executor, nodes_for_role
@@ -252,15 +253,6 @@ class Test:
                 raise Exception("An exception occured while parsing %s at line %d:\n%s" % (test_path, i, e.__str__())) from e
 
         self.check_python_inline()
-
-        # Check that all reference roles are defined
-        known_roles = {'self', 'default'}.union(set(npf.globals.roles.keys()))
-        for script in self.get_scripts():
-            known_roles.add(script.get_role())
-        # for file in self.files:
-        #            for nicref in re.finditer(Node.NICREF_REGEX, file.content, re.IGNORECASE):
-        #                if nicref.group('role') not in known_roles:
-        #                    raise Exception("Unknown role %s" % nicref.group('role'))
 
         # Create imports tests
         for imp in self.imports:
@@ -1723,14 +1715,64 @@ class Test:
                     print(
                         "Passing test %s as it lacks tags %s" % (test.filename, ','.join(missing_tags)))
             else:
-                if test.test_roles_mapping():
-                    filtered_tests.append(test)
-                else:
-                    raise Exception(
-                        "Roles %s cannot be on the same node ! Please use --cluster argument to set them accross nodes" % ' and '.join(
-                           test.config.get_list("role_exclude")))
+                filtered_tests.append(test)
+
+        Test.check_roles(filtered_tests)
+        for test in filtered_tests:
+            if not test.test_roles_mapping():
+                raise Exception(
+                    "Roles %s cannot be on the same node ! Please use --cluster argument to set them accross nodes" % ' and '.join(
+                       test.config.get_list("role_exclude")))
 
         return filtered_tests
+
+    def get_roles(self) -> Tuple[Set[str], Set[str]]:
+        """
+        :return: the roles that the test and its modules run scripts on or send files to, and the ones that follow
+                 default_role_map when they are not in the cluster: those of the ${role:...} references, of the %exit
+                 scripts and of the imports. The default role is in none of them.
+        """
+        exits = [s for s in self.scripts if s.type == SectionScript.TYPE_EXIT]
+        run = {s.get_role() or self.role for s in self.scripts + self.files + self.init_files if s not in exits}
+        run.update(self.sendfile.keys())
+        mapped = {s.get_role() for s in exits + self.imports}
+        for s in self.sections:
+            if not getattr(s, "noparse", False):
+                mapped.update(m.group('role') for m in
+                              re.finditer(Variable.VARIABLE_NICREF_REGEX, getattr(s, "content", None) or ""))
+        for imp in self.imports:
+            imp_run, imp_mapped = imp.test.get_roles()
+            run |= imp_run
+            mapped |= imp_mapped
+        return run - {None, '', 'default', 'self'}, mapped - {None, '', 'default', 'self'}
+
+    @staticmethod
+    def check_roles(tests: List['Test']):
+        """
+        Warns, before anything runs, about the roles of the tests that are not in the cluster and the roles of the
+        cluster that no test uses: together, they are usually a typo. As in nodes_for_role(), nothing is reported
+        without a cluster.
+        """
+        cluster = set(npf.globals.roles.keys()) - {'default'}
+        if not cluster or not tests:
+            return
+        missing = {}
+        used = set()
+        for test in tests:
+            run, mapped = test.get_roles()
+            role_map = test.config.get_dict("default_role_map")
+            for asked in run | mapped:
+                role = role_map.get(asked, asked) if asked not in run and asked not in cluster else asked
+                used.add(role)
+                if role not in cluster:
+                    missing[asked] = role
+        unused = cluster - used
+        for asked, role in sorted(missing.items()):
+            close = difflib.get_close_matches(asked, sorted(unused), n=1)
+            npf.cluster.factory.warn_not_in_cluster(asked, role, suggestion=close[0] if close else None)
+            unused.difference_update(close)
+        for role in sorted(unused):
+            npf.cluster.factory.warn_unused(role, [test.filename for test in tests])
 
     def test_roles_mapping(self):
         for excludes in self.config.get_list("role_exclude"):

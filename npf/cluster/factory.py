@@ -19,14 +19,14 @@ def nodes_for_role(role, self_role=None, self_node=None, default_role_map={}):
         if role in default_role_map:
             role = default_role_map[role]
     if role not in roles:
-        _warn_not_in_cluster(asked, role)
+        warn_not_in_cluster(asked, role)
     return roles.get(role, roles['default'])
 
 
 _warned_roles = set()
 
 
-def _warn_not_in_cluster(asked, role):
+def warn_not_in_cluster(asked, role, suggestion=None):
     """A role that is not in the cluster runs on the default node, localhost. That is what simple tests want, so it is
     silent without --cluster. But when --cluster maps other roles, it is often a typo, in --cluster or in the test."""
     given = sorted(r for r in roles if r != 'default')
@@ -34,8 +34,17 @@ def _warn_not_in_cluster(asked, role):
         return
     _warned_roles.add(role)
     name = role if asked == role else "%s (%s)" % (asked, role)
-    print("Warning: role %s is not in the cluster, which maps %s: it runs on localhost. "
-          "Add %s=localhost to --cluster to silence this warning." % (name, ", ".join(given), role))
+    print("Warning: role %s is not in the cluster, which maps %s: it runs on localhost. %s"
+          "Add %s=localhost to --cluster to silence this warning." % (
+              name, ", ".join(given), "Did you mean %s? " % suggestion if suggestion else "", role))
+
+
+def warn_unused(role, tests):
+    """A role of the cluster that no test uses is often a typo too"""
+    if role in _warned_roles:
+        return
+    _warned_roles.add(role)
+    print("Warning: role %s of the cluster is not used by %s." % (role, ", ".join(tests)))
 
 
 nodePattern = regex.compile(
