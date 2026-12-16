@@ -2,6 +2,7 @@ import os
 import random
 import sys
 import re
+import shlex
 import socket
 import time
 
@@ -9,6 +10,7 @@ import npf
 from npf import osutils
 from npf.cluster.nic import NIC
 from npf.executor.localexecutor import LocalExecutor
+from npf.executor.dockerexecutor import DockerExecutor
 from npf.executor.sshexecutor import SSHExecutor
 from npf.executor.executor import Executor
 from npf.models.variables.variable import Variable
@@ -81,7 +83,7 @@ class Node:
             self.parsed = True
         except FileNotFoundError as e:
             print(
-                f"{clusterFilePath} could not be found, we will connect to {name} with SSH using default parameters"
+                f"{clusterFilePath} could not be found, we will connect to {name} using default parameters"
             )
             self.parsed = False
 
@@ -207,12 +209,81 @@ class Node:
         return node
 
     @classmethod
-    def makeSSH(cls, user, addr, path, port=22, nfs=None):
+    def makeDocker(cls, container, host=None, path=None, nfs=None):
+        """A node running its scripts with `docker exec` in an existing container, on the local docker daemon or on
+        the one at `host` (eg ssh://user@server).
+
+        If the container sees the experiment folder at the same path (bind mount), it is used as a shared (nfs) node.
+        Otherwise (nfs=0, or not found while auto-detecting with nfs unset) files are copied in the container, in
+        `path` (default: same as the experiment folder), as for an SSH node without nfs."""
+        options = npf.globals.options
+        exp_path = os.path.abspath(npf.globals.experiment_path())
+        dex = DockerExecutor(container, host=host)
+        node = Node(container, dex, options.tags)
+        node.nfs = nfs != 0
+        cls._nodes[container] = node
+
+        if options.do_test and options.do_conntest:
+            ret, out = dex.run_raw("echo docker_ok; test -e '%s' && echo access_ok" % os.path.join(exp_path, ".access_test"))
+            if "docker_ok" not in out:
+                raise Exception(f"Could not run commands in container {container}{' on ' + host if host else ''} "
+                                f"(is it running? `docker ps`). It needs a shell and bash.")
+            if "access_ok" not in out:
+                if nfs == 1:
+                    raise Exception(
+                        f"Container {container} does not see the experiment folder at {exp_path}. Start it with "
+                        f"-v {exp_path}:{exp_path} (same path on both sides) or use nfs=0.")
+                node.nfs = False
+        if not node.nfs:
+            dex.path = os.path.abspath(path) if path else exp_path
+            if options.do_test and options.do_conntest:
+                ret, out = dex.run_raw("mkdir -p '%s' && echo ok" % dex.path)
+                if "ok" not in out:
+                    raise Exception(f"Could not create {dex.path} in container {container}")
+            print(f"Container {container} does not share the experiment folder, files will be copied to {dex.path}.")
+        if options.do_test and options.do_conntest and not node.parsed:
+            node._find_docker_nics()
+        node.ip = node.ip or node._nics[0].ip
+        return node
+
+    def _find_docker_nics(self):
+        """Fills the NIC table from the interfaces of the container, eth0 first."""
+        ret, out = self.executor.run_raw(
+            'for d in /sys/class/net/*; do n=${d##*/}; [ "$n" = lo ] && continue; '
+            '[ "$(cat $d/type 2>/dev/null)" = 1 ] || continue; '
+            # veth pairs, as made by GNS3, report "unknown"
+            'case "$(cat $d/operstate 2>/dev/null)" in up|unknown) ;; *) continue ;; esac; '
+            'echo "$n $(cat $d/address) $(ip -4 -o addr show dev $n 2>/dev/null | awk \'{print $4}\' | cut -d/ -f1 | head -n1)"; done')
+        nics = [l.split() for l in out.splitlines() if len(l.split()) >= 2]
+        for i, f in enumerate(sorted(nics)):
+            nic = self._nics[i]
+            nic.ifname, nic.mac = f[0], f[1]
+            if len(f) > 2:
+                nic.ip = f[2]
+        if nics:
+            if len(nics[0]) < 3:
+                # No iproute2 in the container, use what docker knows
+                for nic, ip in zip(self._nics, self.executor.inspect_ips()):
+                    nic.ip = ip
+            self.ip = self._nics[0].ip
+            self.parsed = True
+        else:
+            print(f"WARNING: could not list the interfaces of container {self.name}")
+            ips = self.executor.inspect_ips()
+            if ips:
+                self.ip = ips[0]
+
+    @classmethod
+    def makeSSH(cls, user, addr, path, port=22, nfs=None, overrides=None, mkdir=False):
+        """overrides: connection parameters that win over ~/.ssh/config, see SSHExecutor.overrides
+        mkdir: create path on the node, as ansible does for enoslib hosts, instead of asking for it"""
         options = npf.globals.options
         if path is None:
             path = os.path.abspath(npf.globals.experiment_path())
         node = cls._nodes.get(addr, None)
         sshex = SSHExecutor(user, addr, path, port)
+        if overrides:
+            sshex.overrides = dict(overrides)
 
         node = Node(addr, sshex, options.tags)
         if nfs is not None:
@@ -231,6 +302,8 @@ class Node:
             if not node.nfs:
                 print("Remote is not shared through nfs... Sending .access_test")
                 assert(isinstance(node.executor, SSHExecutor))
+                if mkdir:
+                    sshex.exec(cmd="mkdir -p " + shlex.quote(sshex.path), raw=True, title="Creating " + sshex.path)
                 try:
 
                     node.executor.sendFolder(".access_test", local=npf.globals.experiment_path())

@@ -1,3 +1,4 @@
+import os
 import re
 
 from colorama import Fore, Back, Style
@@ -7,6 +8,9 @@ foreColors = [Fore.CYAN, Fore.RED, Fore.GREEN, Fore.YELLOW, Fore.BLUE, Fore.MAGE
 class Executor:
 
     index = 0
+    # Whether the output of a script is read while it runs. When it is not, its EVENT lines are only seen once it
+    # ends, so a script waiting for them (waitfor=) may wait until the timeout.
+    live_output = True
 
     def __init__(self):
         from npf import globals
@@ -41,6 +45,12 @@ class Executor:
         for result in results[skip:]:
             eb.post(result)
         return len(results)
+
+    @staticmethod
+    def _only_below(only, folder):
+        """:return: the files of only (absolute paths, see sendFolder) that exist in folder, relative to it"""
+        root = os.path.abspath(folder)
+        return sorted(os.path.relpath(f, root) for f in only if f.startswith(root + os.sep) and os.path.lexists(f))
 
     def _print(self, title, line, nl = True):
         try:
