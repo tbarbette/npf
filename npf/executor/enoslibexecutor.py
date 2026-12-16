@@ -1,6 +1,8 @@
 import os
 import re
 import shlex
+import shutil
+import tempfile
 import threading
 import uuid
 from multiprocessing import Queue
@@ -244,15 +246,27 @@ class EnoslibExecutor(Executor):
                     total += os.path.getsize(fp)
         return total
 
-    def sendFolder(self, path, local=None):
+    def sendFolder(self, path, local=None, only=None):
         """Copies a file or folder (relative to `local`, default the current directory) to self.path/path, with
-        ansible's copy module: only the files that changed are sent, as with the SSH executor.
+        ansible's copy module: only the files that changed are sent, as with the SSH executor. If only is given, a set
+        of absolute local paths, only these files are sent.
 
         :return: (bytes sent, bytes already up to date)
         """
         lpath = os.path.join(local, path) if local else path
         if not os.path.exists(lpath):
             raise FileNotFoundError("[Errno 2] No such local file %s in %s" % (lpath, os.getcwd()))
+        if only is not None:
+            # The copy module takes whole folders, and a task per file would be slow: send a copy with only these files
+            with tempfile.TemporaryDirectory(prefix="npf-send-") as staging:
+                for f in self._only_below(only, lpath):
+                    if os.path.isfile(os.path.join(lpath, f)):
+                        dest = os.path.join(staging, path, f)
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(os.path.join(lpath, f), dest)
+                if not os.path.exists(os.path.join(staging, path)):
+                    return 0, 0
+                return self.sendFolder(path, staging)
         remote = self.path + path
         if os.path.isdir(lpath):
             # Each entry on its own, so the ignored folders are left out
@@ -270,7 +284,8 @@ class EnoslibExecutor(Executor):
                 name = "npf-send " + dest
                 sizes[name] = self._tree_size(src)
                 # With the trailing slashes, ansible copies the content of the folder in dest
-                a.copy(task_name=name, src=src + os.sep if is_dir else src, dest=dest + '/' if is_dir else dest)
+                a.copy(task_name=name, src=src + os.sep if is_dir else src, dest=dest + '/' if is_dir else dest,
+                       mode="preserve")
         sent = skipped = 0
         for r in a.results:
             if r.task in sizes:

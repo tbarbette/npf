@@ -81,6 +81,8 @@ Each section can be scoped to a cluster role with `@role`:
 
 Without a role specifier the section runs on the **local** machine (where `npf-run` is invoked). For single-machine experiments, omit the role entirely.
 
+A role can also be a running container, `--cluster client=docker://CONTAINER`, or the Docker nodes of a GNS3 project, `--gns3 PROJECT`: see [`examples/docker-testbed/README.md`](examples/docker-testbed/README.md).
+
 ### Section parameters
 
 Space-separated after the section name:
@@ -315,7 +317,7 @@ tls:%script
 
 `%scripts` and `%import`take `waitfor=XXX` parameters to wait for a given event. Think about dependencies, like between a client and a server and make sure client runs after server is ready. Use `echo "EVENT XXX"` to start the event after the server is ready.
 
-Beware also of the autokill parameter, a script with `autokill=true` (the default) will stop all other scripts when it finishes. Over SSH, NPF sends them a Ctrl-C (one SIGINT, so click and the like stop cleanly and print their results), reads their output until they exit, and kills what is left of them after `hardkill` ms. The next run only starts once they are all gone: a script does not need to wait for the processes of the previous run. Local scripts are killed at once.
+Beware also of the autokill parameter, a script with `autokill=true` (the default) will stop all other scripts when it finishes. Over SSH, NPF sends them a Ctrl-C (one SIGINT, so click and the like stop cleanly and print their results), reads their output until they exit, and kills what is left of them after `hardkill` ms. The next run only starts once they are all gone: a script does not need to wait for the processes of the previous run. Local scripts and those of `docker://` nodes are killed at once.
 
 ## Running experiments
 

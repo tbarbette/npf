@@ -1,3 +1,4 @@
+import os
 import re
 
 from colorama import Fore, Back, Style
@@ -44,6 +45,12 @@ class Executor:
         for result in results[skip:]:
             eb.post(result)
         return len(results)
+
+    @staticmethod
+    def _only_below(only, folder):
+        """:return: the files of only (absolute paths, see sendFolder) that exist in folder, relative to it"""
+        root = os.path.abspath(folder)
+        return sorted(os.path.relpath(f, root) for f in only if f.startswith(root + os.sep) and os.path.lexists(f))
 
     def _print(self, title, line, nl = True):
         try:

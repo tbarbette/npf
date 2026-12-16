@@ -2,6 +2,7 @@ import argparse
 import multiprocessing
 import os
 import shlex
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -159,6 +160,24 @@ class TestEnoslibSendFolder(_ExecutorTest):
 
         ex.deleteFolder("repo")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "repo")))
+
+    def test_only(self):
+        """With --remote-build, only the sources are sent, and configure can be run"""
+        ex = self.executor(en.LocalHost())
+        local = tempfile.mkdtemp(prefix="npf-ut-src-")
+        self.addCleanup(shutil.rmtree, local)
+        os.makedirs(os.path.join(local, "repo", "src"))
+        for f in ("configure", "src/a.c", "src/a.o"):
+            with open(os.path.join(local, "repo", f), "w") as fd:
+                fd.write("x")
+        os.chmod(os.path.join(local, "repo", "configure"), 0o755)
+
+        self.assertEqual(ex.sendFolder("repo", local, only=set()), (0, 0))
+        only = {os.path.join(local, "repo", f) for f in ("configure", "src/a.c", "deleted.c")}
+        self.assertEqual(ex.sendFolder("repo", local, only=only), (2, 0))
+        self.assertTrue(os.access(os.path.join(self.dir, "repo", "configure"), os.X_OK))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "repo", "src")), ["a.c"])
+        self.assertEqual(ex.sendFolder("repo", local, only=only), (0, 2))
 
     def test_missing(self):
         with self.assertRaises(FileNotFoundError):

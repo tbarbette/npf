@@ -154,14 +154,16 @@ class DockerExecutor(LocalExecutor):
         if self.shared:
             return os.getcwd()
         import npf.globals
-        rel = os.path.relpath(os.getcwd(), os.path.abspath(npf.globals.experiment_path()))
+        # getcwd() has no symbolic links, the experiment folder can be given through one
+        rel = os.path.relpath(os.getcwd(), os.path.realpath(npf.globals.experiment_path()))
         return os.path.normpath(os.path.join(self.path, rel))
 
     def exec(self, cmd: str, bin_paths: List[str] = [],
              queue: Queue = None, options=None,
              stdin=None, timeout=None, sudo=False,
-             testdir=None, event=None, title=None, env={}, virt="", nokill=False
+             testdir=None, event=None, title=None, env={}, virt="", nokill=False, hardkill=None
              ) -> [int, str, str, int]:
+        """As LocalExecutor.exec, in the container. A script that is stopped is killed at once too: hardkill is ignored"""
         if not title:
             title = self.container
 
@@ -210,8 +212,9 @@ class DockerExecutor(LocalExecutor):
                               shlex.quote(os.path.join(dest_dir, filename))), input=content)
         return ret == 0
 
-    def sendFolder(self, path, local=None):
-        """Copies a file or folder (relative to `local`, defaults to the current directory) to self.path/path.
+    def sendFolder(self, path, local=None, only=None):
+        """Copies a file or folder (relative to `local`, defaults to the current directory) to self.path/path. If only
+        is given, a set of absolute local paths, only these files are sent.
         Returns (bytes sent, bytes already up to date), the latter is always 0 as everything is sent."""
         if self.shared:
             return 0, 0
@@ -219,8 +222,16 @@ class DockerExecutor(LocalExecutor):
         if not os.path.exists(os.path.join(src_root, path)):
             raise FileNotFoundError("Cannot send %s: not found in %s" % (path, src_root))
         dest_root = os.path.normpath(os.path.join(self.path, os.path.dirname(path)))
-        tar = subprocess.run(["tar", "-C", src_root, "-cf", "-"] + ["--exclude=" + i for i in _IGNORED] + [path],
-                             capture_output=True)
+        if only is None:
+            what, names = [path], None
+        else:
+            # The names are given on stdin: a repository can have too many files for a command line
+            names = "\0".join(os.path.join(path, f) for f in self._only_below(only, os.path.join(src_root, path)))
+            if not names:
+                return 0, 0
+            what, names = ["--null", "-T", "-"], names.encode(errors="surrogateescape")
+        tar = subprocess.run(["tar", "-C", src_root, "-cf", "-"] + ["--exclude=" + i for i in _IGNORED] + what,
+                             input=names, capture_output=True)
         if tar.returncode != 0:
             raise Exception("tar failed for %s: %s" % (path, tar.stderr.decode(errors="replace")))
         ret, _ = self.run_raw("mkdir -p %s && tar -C %s -xf -" % (shlex.quote(dest_root), shlex.quote(dest_root)),

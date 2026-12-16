@@ -2,14 +2,20 @@ import argparse
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 import unittest.mock
 import uuid
 
 import npf.globals
+import npf.parsing
+from npf import cmdline
 from npf.cluster.factory import nodePattern
+from npf.cluster.node import Node
 from npf.executor.dockerexecutor import DockerExecutor, SSHDockerSocket
+from npf.repo.repository import Repository
+from npf.tests.test_driver import Comparator
 
 IMAGE = "debian:bookworm-slim"
 
@@ -138,6 +144,135 @@ class TestDockerNotShared(unittest.TestCase):
         self.ex.exec("echo start; %s" % marker, timeout=2)
         _, out = self.ex.run_raw("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -c '^%s'" % marker)
         self.assertEqual(out.strip(), "0")
+
+
+# Runs the command of `docker exec` on this machine, to test what NPF does around docker without a daemon
+STAND_IN = """#!/bin/bash
+[ "$1" = exec ] || exit 0
+shift
+while [[ "$1" == -* ]]; do shift; done
+shift
+exec "$@"
+"""
+
+# The client reads a %file and ends the run. The server must then be killed in the container. The client has a delay
+# rather than a waitfor=, with which this test would hang, not fail, if the server could not start.
+NPF_TEST = """%config
+n_runs=1
+n_retry=0
+timeout=20
+
+%variables
+N={1,2}
+
+%file@client value.txt
+value $N
+
+%script@server autokill=false
+echo $$ >> PIDS
+sleep 100
+
+%script@client delay=1
+pwd >> PIDS.cwd
+echo RESULT-VALUE $(grep -o '[0-9]*' value.txt)
+"""
+
+
+class TestDockerStandIn(unittest.TestCase):
+    """A whole NPF run on docker:// nodes. Here docker is a script that runs the commands on this machine."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="npf-ut-")
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.folder = os.path.join(self.dir, "experiment")
+        os.mkdir(self.folder)
+        for saved in (npf.globals.roles, Node._nodes):
+            self.addCleanup(lambda d, content: (d.clear(), d.update(content)), saved, dict(saved))
+            saved.clear()
+        self.addCleanup(setattr, npf.globals, "options", npf.globals.options)
+        npf.globals.options = argparse.Namespace(color=False)
+        self.start()
+
+    def start(self):
+        """Sets self.name, the container, and self.root, a folder that it does not share with the host"""
+        os.mkdir(os.path.join(self.dir, "bin"))
+        docker = os.path.join(self.dir, "bin", "docker")
+        with open(docker, "w") as f:
+            f.write(STAND_IN)
+        os.chmod(docker, 0o755)
+        path = unittest.mock.patch.dict(os.environ, PATH=os.path.dirname(docker) + ":" + os.environ["PATH"])
+        path.start()
+        self.addCleanup(path.stop)
+        self.name = "stand-in"
+        self.root = os.path.join(self.dir, "container")
+
+    def run_npf(self, options):
+        """Runs NPF_TEST with the client and the server in the container. :return: VALUE for each N"""
+        pids = self.root + ".pids"
+        script = os.path.join(self.dir, "t.npf")
+        with open(script, "w") as f:
+            f.write(NPF_TEST.replace("PIDS", pids))
+        parser = argparse.ArgumentParser()
+        cmdline.add_verbosity_options(parser)
+        cmdline.add_building_options(parser)
+        cmdline.add_testing_options(parser, regression=False)
+        cmdline.add_graph_options(parser)
+        node = "docker://%s%s" % (self.name, options)
+        args = parser.parse_args(["--test", script, "--force-retest", "--experiment-folder", self.folder,
+                                  "--cluster", "client=" + node, "server=" + node])
+        npf.parsing.parse_nodes(args)
+        series, _ = Comparator([Repository.get_instance("local", options=args)]).run(
+            test_name=args.test_files, tags=args.tags, options=args)
+        container = DockerExecutor(self.name)
+        self.cwd = container.run_raw("cat %s.cwd" % pids)[1].split()
+        left = container.run_raw("for p in $(cat %s); do echo run; kill -0 $p && echo alive; done" % pids)[1]
+        self.assertEqual(left.split(), ["run", "run"], "a server per run, killed at its end")
+        return {run.read_variables()["N"]: results["VALUE"] for run, results in series[0][2].items()}
+
+    def test_shared(self):
+        self.assertEqual(self.run_npf(",nfs=1"), {1: [1.0], 2: [2.0]})
+        for cwd in self.cwd:
+            self.assertEqual(os.path.dirname(cwd), os.path.realpath(self.folder))
+
+    def test_not_shared(self):
+        self.assertEqual(self.run_npf(",nfs=0,path=" + self.root), {1: [1.0], 2: [2.0]})
+        for cwd in self.cwd:
+            self.assertEqual(os.path.realpath(os.path.dirname(cwd)), os.path.realpath(self.root))
+
+    def test_send_folder(self):
+        local = os.path.join(self.dir, "local")
+        os.makedirs(os.path.join(local, "build", "src"))
+        for f in ("build/configure", "build/src/a file.c", "build/src/a.o"):
+            with open(os.path.join(local, f), "w") as fd:
+                fd.write("x")
+        os.chmod(os.path.join(local, "build/configure"), 0o755)
+        ex = DockerExecutor(self.name, path=self.root)
+
+        def files():
+            return sorted(ex.run_raw("cd %s && find build -type f" % self.root)[1].splitlines())
+
+        # With --remote-build, only the sources are sent. A file of git that was deleted locally is skipped.
+        self.assertEqual(ex.sendFolder("build", local, only=set()), (0, 0))
+        sources = {os.path.join(local, f) for f in ("build/configure", "build/src/a file.c", "build/deleted.c")}
+        self.assertGreater(ex.sendFolder("build", local, only=sources)[0], 0)
+        self.assertEqual(files(), ["build/configure", "build/src/a file.c"])
+        self.assertEqual(ex.run_raw("test -x %s/build/configure" % self.root)[0], 0)
+        ex.sendFolder("build", local)
+        self.assertEqual(files(), ["build/configure", "build/src/a file.c", "build/src/a.o"])
+
+
+@unittest.skipUnless(docker_available(), "docker daemon not available")
+class TestDockerRun(TestDockerStandIn):
+    """The same in a real container, that shares the experiment folder"""
+
+    def start(self):
+        self.name = "npf-ut-run-" + uuid.uuid4().hex[:8]
+        self.root = "/tmp/npf-ut-root"
+        r = subprocess.run(["docker", "run", "-d", "--rm", "--name", self.name, "-v", f"{self.folder}:{self.folder}",
+                            IMAGE, "sleep", "600"], capture_output=True, text=True)
+        if r.returncode != 0:
+            self.skipTest("could not start %s: %s" % (IMAGE, r.stderr))
+        self.addCleanup(subprocess.run, ["docker", "rm", "-f", self.name], capture_output=True)
 
 
 class TestSSHDockerSocket(unittest.TestCase):
