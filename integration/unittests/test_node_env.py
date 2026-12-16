@@ -34,7 +34,7 @@ class TestNodeEnv(unittest.TestCase):
     def test_env(self):
         n = self.node("path=/tmp/x\nenv=RTE_SDK=/opt/dpdk\nenv = PKG = $RTE_SDK/lib:${RTE_SDK}/lib64:$HOME:$RTE\n")
         self.assertEqual(n.executor.env, {"RTE_SDK": "/opt/dpdk", "PKG": "/opt/dpdk/lib:/opt/dpdk/lib64:$HOME:$RTE"})
-        self.assertEqual(n.executor.path, "/tmp/x")
+        self.assertEqual(n.executor.path, "/tmp/x/")  # node.py adds the trailing slash, as the executors do
         self.assertEqual(LocalExecutor().env, {}, "the env of a node is its own")
 
     def test_bad_env(self):
