@@ -1,4 +1,6 @@
+from pathlib import Path
 from typing import List
+from npf.osutils import get_valid_filename
 import npf.parsing
 from npf.tests.build import Build
 from npf.tests.regression import Regression, npf
@@ -18,12 +20,27 @@ class Comparator():
     def build_list(self, on_finish, test, build:Build, data_datasets:Dataset, time_datasets):
          on_finish(self.graphs_series + [(test,build,data_datasets[0])], self.time_graphs_series + [(test,build,time_datasets[0])])
 
+    @staticmethod
+    def _tests(repo, test_name, options, tags):
+        tests = Test.expand_folder(test_name, options=options, tags=repo.tags + tags)
+        return npf.parsing.override(options, tests)
+
+    def generate_scripts(self, options):
+        # Resolving the latest build can fetch or check out a repository.
+        for i, repo in enumerate(self.repo_list, 1):
+            build = Build(repo, repo.version or repo.branch, options.result_path)
+            for j, test in enumerate(self._tests(repo, options.test_files, options, options.tags), 1):
+                name = "%d-%s-%d-%s" % (i, get_valid_filename(repo.name), j, test.filename)
+                folder = Path(options.generate_scripts).absolute() / name
+                folder.mkdir(parents=True)
+                test.generate_scripts(build, folder)
+                print("Generated scripts for %s in %s" % (test.filename, folder))
+
     def run(self, test_name, options, tags:List, on_finish=None, do_regress=True):
         for i_repo, repo in enumerate(self.repo_list):
             build = None
             regressor = Regression(repo)
-            tests = Test.expand_folder(test_name, options=options, tags=repo.tags + tags)
-            tests = npf.parsing.override(options, tests)
+            tests = self._tests(repo, test_name, options, tags)
             for test in tests:
                 build, data_dataset, time_dataset = regressor.regress_all_tests(
                     tests=[test],

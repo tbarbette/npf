@@ -83,7 +83,7 @@ class Node:
             self.parsed = True
         except FileNotFoundError as e:
             print(
-                f"{clusterFilePath} could not be found, we will connect to {name} using default parameters"
+                f"{clusterFilePath} could not be found, using default parameters for {name}"
             )
             self.parsed = False
 
@@ -240,7 +240,7 @@ class Node:
                 ret, out = dex.run_raw("mkdir -p '%s' && echo ok" % dex.path)
                 if "ok" not in out:
                     raise Exception(f"Could not create {dex.path} in container {container}")
-            print(f"Container {container} does not share the experiment folder, files will be copied to {dex.path}.")
+            print(f"Container {container} does not share the experiment folder, its experiment path is {dex.path}.")
         if options.do_test and options.do_conntest and not node.parsed:
             node._find_docker_nics()
         node.ip = node.ip or node._nics[0].ip

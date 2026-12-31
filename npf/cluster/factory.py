@@ -60,11 +60,11 @@ def executor(role, default_role_map):
     return nodes_for_role(role, default_role_map=default_role_map)[0].executor
 
 
-def create_local():
-    # Create the test file
-    os.close(os.open(experiment_path() + ".access_test" , os.O_CREAT))
-    local = Node.makeLocal()
-    #Delete the test file
-    os.unlink(experiment_path() + ".access_test")
+def create_local(test_access=True):
+    if test_access:
+        os.close(os.open(experiment_path() + ".access_test" , os.O_CREAT))
+    local = Node.makeLocal(test_access=test_access)
+    if test_access:
+        os.unlink(experiment_path() + ".access_test")
     roles['default'] = [local]
     return local

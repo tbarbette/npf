@@ -532,10 +532,10 @@ class Test:
             role = s.get_role() or self_role
             v["NPF_NODE_MAX"] = len(npf.cluster.factory.nodes_for_role(role))
             if not s.noparse:
-                s.filename = replace_variables(v, s.filename, role, default_role_map = self.config.get_dict("default_role_map"))
+                filename = replace_variables(v, s.filename, role, default_role_map = self.config.get_dict("default_role_map"))
                 p = replace_variables(v, s.content, role,default_role_map = self.config.get_dict("default_role_map"),python_inline=self.python_inline(s))
             else:
-                p = s.content
+                filename, p = s.filename, s.content
             if s.jinja:
                     try:
                         p = _jinja_render(p, v, self.tags, role=role)
@@ -546,7 +546,7 @@ class Test:
                         raise e
             self.warn_python_inline(s, p)
 
-            create_list.append((s.filename, p, role))
+            create_list.append((filename, p, role))
         return create_list
 
     def create_files(self, file_list, path_to_root):
@@ -772,14 +772,42 @@ class Test:
               "its timeout. Use npf.run(..., enoslib_ssh=True) to run ssh hosts with NPF's SSH executor, or delay= "
               "instead of waitfor=." % ", ".join(roles))
 
-    def _execute(self, build, run, v, n_runs=1, n_retry=0, allowed_types=SectionScript.ALL_TYPES_SET, m:multiprocessing.Manager=None, do_imports=True,
-                test_folder=None, event=None, v_internals={}, before_test = None) \
-            -> Tuple[Dict, Dict, str, str, int]:
+    def _static_variables(self):
+        vs = {}
+        for k, v in self.variables.statics().items():
+            vs[k] = v.makeValues()[0]
+        for late_variables in self.get_late_variables():
+            vs.update(late_variables.execute(vs, self, fail=False))
+        return vs
 
+    def _run_variables(self, root_variables, build, v_internals):
+        variables = {}
+        # Includes expose their variables to the parent. Modules keep them private.
+        for imp in self.get_imports():
+            if imp.is_include:
+                for k, v in imp.test.variables.statics().items():
+                    variables[k] = v.makeValues()[0]
+
+        variables.update(root_variables)
+        run = Run(variables)
+
+        run.write_variables().update(build.repo.overriden_variables)
+        variables = run.read_variables().copy()
+
+        for late_variables in self.get_late_variables():
+            variables.update(late_variables.execute({**variables, **v_internals}, test=self))
+
+        for imp in self.get_imports():
+            if imp.is_include:
+                for late_variables in imp.test.get_late_variables():
+                    variables.update(late_variables.execute({**variables, **v_internals}, imp.test))
+
+        return run, variables
+
+    def _prepare_variables(self, v, v_internals):
         # Get address definition for roles from scripts
         self.parse_script_roles()
 
-        # Create temporary folder
         deps_repo = []
         depscripts = [imp.test.scripts for imp in self.imports]
 
@@ -791,17 +819,7 @@ class Test:
                 v_internals[repo.reponame.upper() + '_VERSION'] = repo.version
         v.update(v_internals)
 
-        if test_folder is None:
-            test_folder = self.make_test_folder()
-            f_mine = True
-        else:
-            f_mine = False
-
-        if not os.path.exists(npf.experiment_path() + '/' + test_folder):
-            os.mkdir(npf.experiment_path() + '/' + test_folder)
-        save_path = os.getcwd()
-        os.chdir(npf.experiment_path() + '/' + test_folder)
-
+    def _prepare_files(self, v, allowed_types):
         # Build file list
         file_list = []
         init_or_cleanup = SectionScript.TYPE_INIT in allowed_types or SectionScript.TYPE_CLEANUP in allowed_types
@@ -812,9 +830,6 @@ class Test:
             file_list.extend(self.build_file_list(initv, self.role, files=self.init_files))
         else:
             file_list.extend(self.build_file_list(v, self.role))
-
-        n_exec = 0
-        n_err = 0
 
         for imp in self.get_imports():
             imp.test.parse_script_roles()
@@ -832,86 +847,47 @@ class Test:
             else:
                 file_list.extend(imp.test.build_file_list(imp.imp_v, imp.get_role()))
 
-        self.create_files(file_list, test_folder)
+        return file_list
 
-        # Launching the tests in itself
-        data_results = OrderedDict()  # dict of result_name -> [val, val, val]
-        all_time_results = {}  # dict of kind -> time_value -> {result_name -> [val, val, val]}
-        all_output = []
-        all_err = []
-        for i in range(n_runs):
-            for i_try in range(n_retry + 1):
-                if i_try > 0 and not self.options.quiet:
-                    print("Re-try tests %d/%d..." % (i_try, n_retry + 1))
-                output = ''
-                err = ''
+    def _render_scripts(self, build, variables, allowed_types, test_folder, do_imports=True, m=None):
+        """Expand each script once per target node and instance, before any executor is involved."""
+        tests = [(imp.test, imp.imp_v, imp.get_role()) for imp in self.imports] if do_imports else []
+        for t, v, role in tests + [(self, variables, None)]:
+            v["NPF_ROLE"] = role
+            for script in t.scripts:
+                if script.get_type() not in allowed_types:
+                    continue
+                srole = role or script.get_role()
+                nodes = nodes_for_role(srole)
+                autokill = m.Value('i', 0) if m and parseBool(script.params.get("autokill", t.config["autokill"])) else None
+                v["NPF_NODE_MAX"] = len(nodes)
+                for i_node, node in enumerate(nodes):
+                    v["NPF_NODE"] = node.get_name()
+                    v["NPF_NODE_ID"] = i_node
+                    multi = script.multi
+                    if multi is None:
+                        multi = [0]
+                    elif multi == '*':
+                        multi = range(1, (node.multi or 1) + 1)
+                    elif type(multi) == str:
+                        multi = [int(multi)]
 
-                if before_test:
-                    before_test(i,i_try)
-
-                queue = m.Queue()
-
-                event = EventBus(m)
-
-                remote_params = []
-                for t, v, role in (
-                                          [(imp.test, imp.imp_v, imp.get_role()) for imp in
-                                           self.imports] if do_imports else []) + [
-                                      (self, v, None)]:
-
-                  v["NPF_ROLE"] = role
-                  for script in t.scripts:
-                    srole = role or script.get_role()
-                    nodes = npf.cluster.factory.nodes_for_role(srole)
-
-                    autokill = m.Value('i', 0) if parseBool(script.params.get("autokill", t.config["autokill"])) else None
-                    nokill = parseBool(script.params.get("nokill", t.config["nokill"]))
-                    hardkill = float(script.params.get("hardkill", t.config["hardkill"]))
-
-                    v["NPF_NODE_MAX"] = len(nodes)
-                    for i_node, node in enumerate(nodes):
-                      v["NPF_NODE"] = node.get_name()
-                      v["NPF_NODE_ID"] = i_node
-                      multi = script.multi
-
-                      if multi is None:
-                          multi = [0]
-                      elif multi == '*':
-                          if node.multi:
-                              multi = range(1, node.multi + 1)
-                          else:
-                              multi = [1]
-                      elif type(multi) == str:
-                          multi = [int(multi)]
-
-                      for i_multi in multi:
+                    for i_multi in multi:
                         if autokill is not None:
-                            autokill.value = autokill.value + 1
-                        if not script.get_type() in (allowed_types.difference(set([SectionScript.TYPE_EXIT]))):
-                            continue
+                            autokill.value += 1
                         param = RemoteParameters()
                         param.sudo = script.params.get("sudo", False)
 
-                        remote_test_folder = node.experiment_path() + os.sep + test_folder + os.sep
-                        self.update_constants(v, build, remote_test_folder, out_path=None, node=node)
+                        if m is not None:
+                            self.update_constants(v, build, os.path.join(node.experiment_path(), test_folder), node=node)
                         v["NPF_MULTI"] = i_multi
                         v["NPF_MULTI_ID"] = i_multi
                         v["NPF_MULTI_MAX"] = node.multi if node.multi is not None else 1
                         v["NPF_ARRAY_ID"] = (i_node * v["NPF_MULTI_MAX"]) + i_multi
                         v["NPF_ARRAY_MAX"] = len(nodes) * v["NPF_MULTI_MAX"]
 
-                        #Checking if the script has a filter
-                        c = True # Should we continue?
-                        for ik, iv in script.params.items():
-                            if ik.startswith('ifeq-'):
-                                ik=ik[5:]
-                                if ik not in v:
-                                    print("WARNING: Filtering for %s for script %s but it is not in the variables" % (ik, param.title))
-                                if v[ik] != iv:
-                                    c = False
-                                    break
-
-                        if not c:
+                        # Only scripts whose ifeq- filters match are sent to the node.
+                        if any(v[k[5:]] != value for k, value in script.params.items() if k.startswith("ifeq-")):
                             continue
 
                         if node.mode == "netns" and i_multi > 0:
@@ -935,52 +911,173 @@ class Test:
                                     print(param.commands.splitlines()[e.lineno])
                                 raise e
                         self.warn_python_inline(script, param.commands)
-                        param.options = self.options
-                        param.queue = None if nokill else queue
-                        param.stdin = t.stdin.content
-                        timeout = t.config['timeout']
-                        if 'timeout' in script.params:
-                            timeout = float(script.params['timeout'])
-                        if self.config['timeout'] == -1 or self.config['timeout'] > timeout:
-                            timeout = self.config['timeout']
-                        if timeout == -1 or timeout == "-1":
-                            timeout = None
-
-                        param.timeout = timeout
-                        script.timeout = timeout
-                        param.role = srole
-                        param.role_id = i_node
-                        param.default_role_map = self.config.get_dict("default_role_map")
-                        param.nodes = npf.cluster.factory.nodes_for_role(param.role)
-                        param.delay = script.delay()
-
-                        deps_bin_path = [repo.get_remote_bin_folder(node) for repo in script.get_deps_repos(self.options) if
-                                         not repo.reponame in self.options.ignore_deps]
-                        param.bin_paths = deps_bin_path + [build.get_remote_bin_folder(node)]
-                        param.testdir = test_folder
-                        param.event = event
                         param.script = script
-                        param.name = script.get_name(True)
-                        if self.options.preserve_temp:
-                            self._name_output(param, script, run, i, n_runs, node, i_node if len(nodes) > 1 else None,
-                                              i_multi)
+                        param.role = srole
+                        param.nodes = nodes
+                        param.role_id = i_node
                         param.autokill = autokill
-                        param.nokill = nokill
-                        param.hardkill = hardkill
-                        param.env = OrderedDict()
-                        if self.options.keep_env:
-                            param.env.update({key:os.environ[key] for key in self.options.keep_env})
-                        param.env.update(v_internals)
-                        param.env.update([(k, v.replace('$NPF_BUILD_PATH', build.repo.get_build_path())) for k, v in
-                                          build.repo.env.items()])
+                        yield t, param, i_multi
+
+    def _render_exits(self, variables):
+        """Exit scripts run once per node, after all parallel scripts have finished."""
+        role_map = self.config.get_dict("default_role_map")
+        for t, v in [(imp.test, imp.imp_v) for imp in self.imports] + [(self, variables)]:
+            for script in t.get_scripts():
+                if script.type != SectionScript.TYPE_EXIT:
+                    continue
+                role = script.get_role()
+                nodes = nodes_for_role(role, default_role_map=role_map)
+                for i_node, node in enumerate(nodes):
+                    v["NPF_NODE"] = node.get_name()
+                    v["NPF_NODE_ID"] = i_node
+                    param = RemoteParameters()
+                    param.script = script
+                    param.role = role
+                    param.nodes = nodes
+                    param.role_id = i_node
+                    param.commands = replace_variables(v, script.content, self_role=role, default_role_map=role_map,
+                                                       python_inline=self.python_inline(script))
+                    self.warn_python_inline(script, param.commands)
+                    yield t, param, 0
+
+    def generate_scripts(self, build, folder):
+        """Write each distinct run locally. No builds, requirements, executors or result processing."""
+        options = self.options
+        constants = {}
+        # Files and scripts share the same relative paths from every <phase>/<node> directory.
+        self.update_constants(constants, build, folder / "run-001" / "localhost", folder)
+        if options.do_init:
+            self._write_scripts(build, folder / "init", self._static_variables(), constants, {"init"})
+
+        combinations = self.variables.expand(method=options.design, overriden=set(build.repo.overriden_variables))
+        for i, root in enumerate(combinations, 1):
+            _, variables = self._run_variables(root, build, constants)
+            self._write_scripts(build, folder / ("run-%03d" % i), variables, constants, {"script", "exit"})
+
+        if options.do_init and self._has_cleanup():
+            self._write_scripts(build, folder / "cleanup", self._static_variables(), constants, {"cleanup"})
+
+    def _write_scripts(self, build, folder, variables, constants, types):
+        def node_folder(node):
+            name = node.get_name()
+            if name in (".", ".."):
+                raise ValueError("Invalid node name: %s" % name)
+            target = folder / name
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+
+        self._prepare_variables(variables, constants)
+        for filename, content, role in self._prepare_files(variables, types):
+            # A substituted %file name must not escape the output directory.
+            if not filename or filename in (".", "..") or Path(filename).name != filename:
+                raise ValueError("Invalid generated file name: %s" % filename)
+            for node in nodes_for_role(role):
+                with (node_folder(node) / filename).open("x") as f:
+                    f.write(content)
+
+        scripts = self._render_scripts(build, variables, types - {SectionScript.TYPE_EXIT}, folder)
+        if SectionScript.TYPE_EXIT in types:
+            scripts = itertools.chain(scripts, self._render_exits(variables))
+        for index, (_, param, multi) in enumerate(scripts, 1):
+            target = node_folder(param.nodes[param.role_id])
+            script = param.script
+            name = "%02d-%s-%s.sh" % (index, script.type, get_valid_filename(script.get_name(True)))
+            with (target / name).open("x") as f:
+                f.write("#!/usr/bin/env bash\n")
+                params = "".join(" %s=%s" % item for item in script.params.items())
+                f.write("# %%%s@%s%s (node %d, instance %d)\n" %
+                        (script.type, param.role or "default", params, param.role_id, multi))
+                f.write(param.commands)
+
+    def _execute(self, build, run, v, n_runs=1, n_retry=0, allowed_types=SectionScript.ALL_TYPES_SET, m:multiprocessing.Manager=None, do_imports=True,
+                test_folder=None, event=None, v_internals={}, before_test = None) \
+            -> Tuple[Dict, Dict, str, str, int]:
+
+        self._prepare_variables(v, v_internals)
+
+        if test_folder is None:
+            test_folder = self.make_test_folder()
+            f_mine = True
+        else:
+            f_mine = False
+
+        if not os.path.exists(npf.experiment_path() + '/' + test_folder):
+            os.mkdir(npf.experiment_path() + '/' + test_folder)
+        save_path = os.getcwd()
+        os.chdir(npf.experiment_path() + '/' + test_folder)
+
+        n_exec = 0
+        n_err = 0
+        file_list = self._prepare_files(v, allowed_types)
+        self.create_files(file_list, test_folder)
+
+        # Launching the tests in itself
+        data_results = OrderedDict()  # dict of result_name -> [val, val, val]
+        all_time_results = {}  # dict of kind -> time_value -> {result_name -> [val, val, val]}
+        all_output = []
+        all_err = []
+        for i in range(n_runs):
+            for i_try in range(n_retry + 1):
+                if i_try > 0 and not self.options.quiet:
+                    print("Re-try tests %d/%d..." % (i_try, n_retry + 1))
+                output = ''
+                err = ''
+
+                if before_test:
+                    before_test(i,i_try)
+
+                queue = m.Queue()
+
+                event = EventBus(m)
+
+                remote_params = []
+                for t, param, i_multi in self._render_scripts(build, v, allowed_types - {SectionScript.TYPE_EXIT},
+                                                               test_folder, do_imports, m):
+                    script, nodes, i_node = param.script, param.nodes, param.role_id
+                    node = nodes[i_node]
+                    nokill = parseBool(script.params.get("nokill", t.config["nokill"]))
+                    hardkill = float(script.params.get("hardkill", t.config["hardkill"]))
+                    param.options = self.options
+                    param.queue = None if nokill else queue
+                    param.stdin = t.stdin.content
+                    timeout = t.config['timeout']
+                    if 'timeout' in script.params:
+                        timeout = float(script.params['timeout'])
+                    if self.config['timeout'] == -1 or self.config['timeout'] > timeout:
+                        timeout = self.config['timeout']
+                    if timeout == -1 or timeout == "-1":
+                        timeout = None
+
+                    param.timeout = timeout
+                    script.timeout = timeout
+                    param.default_role_map = self.config.get_dict("default_role_map")
+                    param.delay = script.delay()
+
+                    deps_bin_path = [repo.get_remote_bin_folder(node) for repo in script.get_deps_repos(self.options) if
+                                     not repo.reponame in self.options.ignore_deps]
+                    param.bin_paths = deps_bin_path + [build.get_remote_bin_folder(node)]
+                    param.testdir = test_folder
+                    param.event = event
+                    param.name = script.get_name(True)
+                    if self.options.preserve_temp:
+                        self._name_output(param, script, run, i, n_runs, node, i_node if len(nodes) > 1 else None,
+                                          i_multi)
+                    param.nokill = nokill
+                    param.hardkill = hardkill
+                    param.env = OrderedDict()
+                    if self.options.keep_env:
+                        param.env.update({key:os.environ[key] for key in self.options.keep_env})
+                    param.env.update(v_internals)
+                    param.env.update([(k, v.replace('$NPF_BUILD_PATH', build.repo.get_build_path())) for k, v in
+                                      build.repo.env.items()])
 
 
-                        if self.options.rand_env:
-                            param.env['RANDENV'] = ''.join(random.choice(string.ascii_lowercase) for i in range(random.randint(0,self.options.rand_env)))
-                        if 'waitfor' in script.params:
-                            param.waitfor = script.params['waitfor']
+                    if self.options.rand_env:
+                        param.env['RANDENV'] = ''.join(random.choice(string.ascii_lowercase) for i in range(random.randint(0,self.options.rand_env)))
+                    if 'waitfor' in script.params:
+                        param.waitfor = script.params['waitfor']
 
-                        remote_params.append(param)
+                    remote_params.append(param)
 
                 n = len(remote_params)
                 n_exec += n
@@ -1041,7 +1138,7 @@ class Test:
                         sys.exit(1)
                     if c != 0:
                         n_err = n_err + 1
-                        if parseBool(script.params.get("critical", t.config["critical"])):
+                        if parseBool(script.params.get("critical", self.config["critical"])):
                             critical_failed = True
                             print("[ERROR] A critical script failed ! Results will be ignored")
                         if not (c > 128 and event.is_terminated()):
@@ -1066,29 +1163,12 @@ class Test:
                         err += e
 
                 if SectionScript.TYPE_EXIT in allowed_types:
-                 for s,vlist in [(t.test,t.imp_v) for t in self.imports] + [(self, v)]:
-                  for script in s.get_scripts():
-                    if not script.type == SectionScript.TYPE_EXIT:
-                        continue
-                    exitscripts=script.content
-                    role_map = self.config.get_dict("default_role_map")
-                    role = None
-
-                    role = script.get_role()
-
-                    for i_node, node in enumerate(npf.cluster.factory.nodes_for_role(role, default_role_map=role_map)):
-                        vlist["NPF_NODE"] = node.get_name()
-                        vlist["NPF_NODE_ID"] = i_node
-
-                        cmd = replace_variables(
-                            vlist,
-                            exitscripts,self_role = role, default_role_map = role_map,
-                            python_inline=self.python_inline(script))
-                        self.warn_python_inline(script, cmd)
-                        node=node
+                    for _, param, _ in self._render_exits(v):
+                        script, i_node = param.script, param.role_id
+                        node = param.nodes[i_node]
                         # The local executor already runs in the test folder: a relative path made a test folder in it
                         exit_folder = os.path.join(node.experiment_path(), test_folder)
-                        ncmd = "mkdir -p " + exit_folder + " && cd " + exit_folder + ";\n" + cmd
+                        ncmd = "mkdir -p " + exit_folder + " && cd " + exit_folder + ";\n" + param.commands
                         start, c = time.time(), -1
 
                         # Execution of the %exit script
@@ -1102,7 +1182,6 @@ class Test:
                         output += s_output
                         err += s_err
                         if self.options.preserve_temp:
-                            param = RemoteParameters()
                             param.options = self.options
                             param.name = script.get_name(True)
                             self._name_output(param, script, run, i, n_runs, node, i_node if i_node else None)
@@ -1314,11 +1393,7 @@ class Test:
         if (allowed_types is None or "init" in allowed_types) and options.do_init:
             if not options.quiet:
                 print("Executing init scripts...")
-            vs = {}
-            for k, v in self.variables.statics().items():
-                vs[k] = v.makeValues()[0]
-            for late_variables in self.get_late_variables():
-                vs.update(late_variables.execute(vs, self, fail=False))
+            vs = self._static_variables()
             data_results, all_time_results, output, err, num_exec, num_err = self.execute(build, Run(vs), v=vs, n_runs=1,
                                                                                       n_retry=0,
                                                                                       allowed_types={"init"},
@@ -1337,21 +1412,20 @@ class Test:
                 raise ScriptInitException()
             self.init_ran = True
 
+    def _has_cleanup(self):
+        return any(script.get_type() == SectionScript.TYPE_CLEANUP
+                   for t in [self] + [imp.test for imp in self.imports] for script in t.scripts)
+
     def do_cleanup_all(self, build, options, test_folder=None, v_internals={}, m: multiprocessing.Manager=None):
         """Run the %cleanup scripts once, after the last run, if the %init scripts ran"""
         if not getattr(self, "init_ran", False):
             return
         self.init_ran = False
-        if not any(script.get_type() == SectionScript.TYPE_CLEANUP
-                   for t in [self] + [imp.test for imp in self.imports] for script in t.scripts):
+        if not self._has_cleanup():
             return
         if not options.quiet:
             print("Executing cleanup scripts...")
-        vs = {}
-        for k, v in self.variables.statics().items():
-            vs[k] = v.makeValues()[0]
-        for late_variables in self.get_late_variables():
-            vs.update(late_variables.execute(vs, self, fail=False))
+        vs = self._static_variables()
         if m is None:
             m = multiprocessing.Manager()
         data_results, all_time_results, output, err, num_exec, num_err = self.execute(build, Run(vs), v=vs, n_runs=1,
@@ -1424,32 +1498,7 @@ class Test:
             for root_variables in all_variables:
                 n += 1
 
-                variables = {}
-                shadow_variables = {}
-                for imp in self.get_imports():
-                  #If the module is an include, the variables should be visible to the user, for a real module, it's only a default initialization
-                  if imp.is_include:
-                    for k,v in imp.test.variables.statics().items():
-                        variables[k] = v.makeValues()[0]
-
-                variables.update(root_variables)
-                run = Run(variables)
-
-                run.write_variables().update(build.repo.overriden_variables)
-                variables = run.read_variables().copy()
-
-                if shadow_variables:
-                    shadow_variables.update(root_variables)
-                    shadow_variables.update(build.repo.overriden_variables)
-                    variables.update(shadow_variables)
-
-                for late_variables in self.get_late_variables():
-                    variables.update(late_variables.execute({**variables, **v_internals}, test=self))
-
-                for imp in self.get_imports():
-                  if imp.is_include:
-                    for late_variables in imp.test.get_late_variables():
-                        variables.update(late_variables.execute({**variables, **v_internals}, imp.test))
+                run, variables = self._run_variables(root_variables, build, v_internals)
 
                 r_status, r_out, r_err = self.test_require({**variables, **v_internals}, build)
                 if not r_status:
