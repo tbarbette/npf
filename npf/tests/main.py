@@ -28,10 +28,22 @@ def main():
 
     b = npf.cmdline.add_building_options(parser)
     t = npf.cmdline.add_testing_options(parser)
+    t.add_argument('--generate-scripts', metavar='DIR',
+                   help='Write the scripts and files for each node to DIR without connecting to nodes or running tests')
     g = npf.cmdline.add_graph_options(parser)
 
     # Launch the generic parsing
     args = parser.parse_args()
+
+    if args.generate_scripts is not None:
+        if not args.generate_scripts:
+            parser.error("--generate-scripts needs an output directory")
+        if args.gns3:
+            parser.error("--generate-scripts cannot discover GNS3 nodes offline. Use --cluster instead.")
+        if any(m.lower().startswith("gp") or "zl" in m.lower() or "minacceptable" in m.lower()
+               for m in args.design.replace("\n", ";").split(";")):
+            parser.error("--generate-scripts needs an experimental design independent of results")
+        args.do_test = False
 
     # Parse the cluster options
     npf.parsing.parse_nodes(args)
@@ -47,6 +59,10 @@ def main():
 
     # Comparator will handle the comparison between each repo in the list
     comparator = Comparator(repo_list)
+
+    if args.generate_scripts:
+        comparator.generate_scripts(args)
+        return
 
     # Create a proper file name for the output
     filename = npf.build_output_filename(repo_list)

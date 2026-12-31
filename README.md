@@ -105,6 +105,31 @@ When launching NPF, you will also give the name of one or more *repositories*, w
 
 Your test script will also define a few script *roles*, such as `client` or `server` as in the example above. When you actually launch your experiment, you must tell which machine (physical or virtual) will take the role. For simple cases, passing the address of a machine with the `--cluster role=machine` will be enough. A role that is not given runs on the local machine, so a simple test runs locally without any `--cluster`; when some roles are given, NPF warns about the roles of the test that are not, and about the given roles that the test does not use, as these are usually a typo. When you'd like to define parameters such as IPs and MAC addresses, you can define a *cluster* file that will describe details about each machine. See the [cluster documentation](https://npf.readthedocs.io/en/latest/cluster.html) for more details.
 
+### Generate scripts without running the test
+
+To inspect what each machine would run, give `npf` a directory for the scripts and files.
+
+```bash
+npf --test examples/iperf.npf --cluster server=10.0.0.1 client=10.0.0.2 --generate-scripts scripts
+```
+
+Look under `scripts/<repository-and-test>/run-001/10.0.0.2/` for the first client script. Each variable
+combination gets one directory, regardless of `n_runs`. Each node gets its own Bash scripts and rendered
+`%file` inputs. Run `%exit` scripts after the other scripts of that run. The `init` and `cleanup` directories
+hold the one-time scripts and their `%init-file` inputs. Use a fresh output directory to avoid overwriting files.
+
+NPF renders trusted templates locally. It skips builds, connection checks, `%require`, transfers, result
+processing and graphs. Supply `--cluster` directly instead of using GNS3 discovery. Without a `.node` file,
+the node address stands in for the first NIC's IP. Configure other NIC values in `.node` files.
+Use an experimental design that does not need results. To run a script by hand, prepare its dependencies
+and environment, then run `bash <script>` in its node directory. The header records options such as
+`sudo`, `delay` and `waitfor` for you to handle manually.
+
+The CLI entry point in [main.py](npf/tests/main.py) disables probes before [parse_nodes](npf/parsing.py)
+sets up roles. [Comparator.generate_scripts](npf/tests/test_driver.py) selects tests and applies overrides.
+[Test.generate_scripts](npf/tests/test.py) shares variable expansion, file rendering, `_render_scripts`
+and `_render_exits` with normal runs, then writes the output locally without calling an executor.
+
 ### Where to continue from here?
 Have you read the [writing tests documentation](https://npf.readthedocs.io/en/latest/tests.html)? Then, inspire yourself from the test script files in `tests/`, and write your own!
 

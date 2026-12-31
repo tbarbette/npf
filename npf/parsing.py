@@ -37,7 +37,8 @@ def initialize(args):
 
 def parse_nodes(args):
     initialize(args)
-    local = create_local()
+    check_access = not getattr(args, "generate_scripts", None)
+    local = create_local(test_access=check_access)
 
     cluster = list(get_options().cluster)
     if getattr(get_options(), 'gns3', None):
@@ -50,7 +51,8 @@ def parse_nodes(args):
     for val in cluster:
 
         # Create the test file
-        os.close(os.open(experiment_path() + ".access_test" , os.O_CREAT))
+        if check_access:
+            os.close(os.open(experiment_path() + ".access_test" , os.O_CREAT))
 
         variables : list[str] = val.split(',')
         if len(variables) == 0:
@@ -91,7 +93,7 @@ def parse_nodes(args):
         role = match.group('role')
         if role in roles:
             roles[role].append(node)
-            print("Role %s has multiple nodes. The role will be executed by multiple machines. If this is not intended, fix your --cluster option." % role)
+            print("Role %s maps to multiple nodes. If this is not intended, fix your --cluster option." % role)
         else:
             roles[role] = [node]
 
@@ -106,8 +108,14 @@ def parse_nodes(args):
             else:
                 raise Exception("Unknown cluster variable : %s" % var)
 
+        if not check_access and node is not local:
+            # Without discovery, use the configured address for the node and its first unconfigured NIC.
+            node.ip = node.addr = node.executor.addr
+            if not node.parsed:
+                node.get_nic(0).ip = node.ip
+
         #Delete the test file if it still exists (if the remote is the local machine, it won't)
-        if os.path.exists(experiment_path() + ".access_test"):
+        if check_access and os.path.exists(experiment_path() + ".access_test"):
             os.unlink(experiment_path() + ".access_test")
 
 
